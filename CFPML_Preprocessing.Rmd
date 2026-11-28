@@ -1,0 +1,2149 @@
+---
+title: "CFP-ML: Data Preprocessing and Imputation"
+editor: visual
+format: 
+  html:
+    code-tools: true
+    code-copy: true
+    code-line-numbers: true
+    code-link: true
+    theme: united
+    highlight-style: tango
+    df-print: paged
+    code-fold: show
+    toc: true
+    toc-float: true
+    self-contained: true
+---
+
+This script builds the analysis file used by the Python modelling notebook. It (1) scores the BFI-2 facets, the demographic variables, and the dementia risk factors, (2) builds the three cognitive outcomes, (3) imputes missing predictor values, and (4) writes `CFP_ML_MiceImputedPredictors_ThreeOutcomes_10_23_2026.csv`.
+
+Variable names use CFP wave numbers. Waves 10, 11, 12, 13, and 14 correspond to Years 10, 12, 14, 16, and 18 in the manuscript. Columns prefixed `m` hold mothers' data, columns prefixed `d` hold fathers' data, and `w` columns combine the two.
+
+The raw data cannot be shared publicly (see the Data and Code Availability Statement in the manuscript), so the data files are not part of this repository. Data file locations that contain personal names, and the participant IDs needed for two record-level corrections, are kept in a private configuration file (`CFPML_private_config_DO_NOT_SHARE.R`) that is also not shared; it defines the objects written in `CamelCase` with the suffixes `File`, `ID`, and `Value` used below.
+
+# Housekeeping
+
+```{r}
+# Run with the working directory set to the folder that contains this file (the default when knitting).
+set.seed(42)
+options(max.print = 2000, width = 120, repr.matrix.max.rows = 600, repr.matrix.max.cols = 210)
+
+library(dplyr)
+library(tidyverse)
+library(naniar)
+library(haven)
+# mice and VIM are loaded in the Missingness and Imputation section.
+
+# Private configuration (not shared): data file locations and participant IDs. Defines
+# MainDataFile, RiskFactorFile, RiskFactorUpdateFile, MissingMemoryItemFile, PhysicalActivityFile,
+# DuplicatedRecordID, MissingAgeID, and MissingAgeW11Value.
+source("CFPML_private_config_DO_NOT_SHARE.R")
+```
+
+# Helper Function
+
+```{r}
+parse_dash_range = function(x) {
+  # Vectorized parser for character vectors that may contain "num-num" range
+  # patterns (with optional decimals). Returns a numeric vector of the same
+  # length: range patterns are replaced by their midpoint; everything else is
+  # coerced via as.numeric (NA on failure).
+  out <- suppressWarnings(as.numeric(x))
+  rng_idx <- which(stringr::str_detect(x, "^[0-9]+(\\.[0-9]+)?-[0-9]+(\\.[0-9]+)?$"))
+  if (length(rng_idx) > 0) {
+    parts <- stringr::str_split_fixed(x[rng_idx], "-", 2)
+    out[rng_idx] <- (as.numeric(parts[, 1]) + as.numeric(parts[, 2])) / 2
+  }
+  out
+}
+
+```
+
+# Personality Facets
+
+## Getting the data
+
+```{r}
+df = haven::read_sav(MainDataFile)
+df = df |> filter(PID>=20) # adults only (children have a PID of 10)
+
+attributes(df$m10bfi201)
+```
+
+## Selecting the BFI-2 items
+
+```{r}
+Personality = df |> select('FAMID','PID','ID', matches("^[md](10|11|12)(bfi)"))
+head(Personality)
+```
+
+## Item Reversals
+
+```{r}
+# BFI-2 scoring key (R = reverse-keyed):
+#Domain Scales
+#Extraversion: 1, 6, 11R, 16R, 21, 26R, 31R, 36R, 41, 46, 51R, 56
+#Agreeableness: 2, 7, 12R, 17R, 22R, 27, 32, 37R, 42R, 47R, 52, 57
+#Conscientiousness: 3R, 8R, 13, 18, 23R, 28R, 33, 38, 43, 48R, 53, 58R
+#Negative Emotionality: 4R, 9R, 14, 19, 24R, 29R, 34, 39, 44R, 49R, 54, 59
+#Open-Mindedness: 5R, 10, 15, 20, 25R, 30R, 35, 40, 45R, 50R, 55R, 60
+
+#Facet Scales
+#Sociability: 1, 16R, 31R, 46
+#Assertiveness: 6, 21, 36R, 51R
+#Energy Level: 11R, 26R, 41, 56
+#Compassion: 2, 17R, 32, 47R
+#Respectfulness: 7, 22R, 37R, 52
+#Trust: 12R, 27, 42R, 57
+#Organization: 3R, 18, 33, 48R
+#Productiveness: 8R, 23R, 38, 53
+#Responsibility: 13, 28R, 43, 58R
+#Anxiety: 4R, 19, 34, 49R
+#Depression: 9R, 24R, 39, 54
+#Emotional Volatility: 14, 29R, 44R, 59
+#Intellectual Curiosity: 10, 25R, 40, 55R
+#Aesthetic Sensitivity: 5R, 20, 35, 50R
+#Creative Imagination: 15, 30R, 45R, 60
+
+```
+
+```{r}
+ReversalNumbers = c(3,4,5,8,9,11,12,16,17, #these numbers have been double checked against the scoring key above and are accurate
+                    22,23,24,25,26,28,29,30,
+                    31,36,37,42,44,45,47,48,49,
+                    50,51,55,58)
+ReversalNumbers = sprintf("%02d", ReversalNumbers)
+ReversalNumbers
+```
+
+```{r}
+# Only Waves 10-12 are reversed, because only those waves are used here.
+
+Persons=c("m","d")
+
+Waves=c("10","11","12")
+
+ReversalItemGrid =  expand.grid(
+  person = Persons,
+  wave = Waves,
+  name = 'bfi2',
+  item = ReversalNumbers,
+  stringsAsFactors = FALSE
+)
+
+ReversalItemGrid$ToBeReversed = do.call(paste0, ReversalItemGrid)
+
+Personality[ReversalItemGrid$ToBeReversed] = 5 - Personality[ReversalItemGrid$ToBeReversed]
+head(Personality)
+```
+
+## Creating Facets
+
+```{r}
+FacetMap <- list(
+  # Extraversion
+  Sociability   = c("01", "16", "31", "46"),
+  Assertiveness = c("06", "21", "36", "51"),
+  EnergyLevel   = c("11", "26", "41", "56"),
+
+  # Agreeableness
+  Compassion     = c("02", "17", "32", "47"),
+  Respectfulness = c("07", "22", "37", "52"),
+  Trust          = c("12", "27", "42", "57"),
+
+  # Conscientiousness
+  Organization   = c("03", "18", "33", "48"),
+  Productiveness = c("08", "23", "38", "53"),
+  Responsibility = c("13", "28", "43", "58"),
+
+  # Negative Emotionality
+  Anxiety             = c("04", "19", "34", "49"),
+  Depression          = c("09", "24", "39", "54"),
+  EmotionalVolatility = c("14", "29", "44", "59"),
+
+  # Open-Mindedness
+  IntellectualCuriosity = c("10", "25", "40", "55"),
+  AestheticSensitivity  = c("05", "20", "35", "50"),
+  CreativeImagination   = c("15", "30", "45", "60")
+)
+
+FacetCombinations = expand.grid(
+  person = Persons,
+  wave = Waves,
+  name = 'bfi2',
+  facet = names(FacetMap),
+  stringsAsFactors = FALSE
+) |>  mutate(
+    prefix = paste0(person, wave, "bfi2"),
+    items = map(facet, ~FacetMap[[.x]]),
+    cols = map2(prefix, items, ~paste0(.x, .y)),
+    facet_col_name = paste0(person,wave, "_", facet)
+  )
+FacetCombinations |> slice(1) 
+FacetCombinations |> slice(1) |> pull(cols)
+FacetCombinations
+```
+
+```{r}
+FacetScores <- FacetCombinations %>% 
+  mutate(
+    scores = map(cols, ~ rowMeans(select(Personality, all_of(.x)), na.rm = TRUE))
+  ) %>%
+  select(facet_col_name, scores) %>%
+  unnest_longer(scores, indices_to = "row") %>%
+  pivot_wider(names_from = facet_col_name, values_from = scores) %>%
+  arrange(row) %>%
+  select(-row) %>%
+  bind_cols(select(Personality, ID, FAMID), .)
+FacetScores
+```
+
+```{r}
+
+# Convert to long format
+FacetScores_long <- FacetScores |>
+  pivot_longer(
+    cols = matches("^[md][0-9]{2}_"), 
+    names_to = c("person", "wave", "facet"),
+    names_pattern = "([md])([0-9]{2})_(.+)",
+    values_to = "score"
+  )
+
+FacetScores_long  = FacetScores_long |>  mutate(PID = as.numeric(str_sub(as.character(ID), -2)))
+FacetScores_long 
+```
+
+```{r}
+# Join PID and filter by person
+
+LongitudinalComposites_harmonized <- FacetScores_long |>
+  mutate(is_mother = PID < 30) |>
+  filter(
+    (person == "m" & is_mother) | (person == "d" & !is_mother)
+  ) |>
+  group_by(ID, FAMID, PID, facet) |>
+  summarize(composite = mean(score, na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(
+    id_cols = c(ID, FAMID, PID),
+    names_from = facet,
+    values_from = composite
+  ) |>
+  filter(rowSums(!is.na(across(names(FacetMap)))) > 0)
+LongitudinalComposites_harmonized
+```
+
+```{r}
+PersonalityFacets = LongitudinalComposites_harmonized |> filter(rowSums(
+                                            !is.na(across(names(FacetMap))) #at least one column has a value
+                                            ) > 0) |> select(-c(FAMID,PID))
+```
+
+```{r}
+PersonalityFacets |> cor() |> round(2) |> as.data.frame()
+colSums(is.na(PersonalityFacets ))
+# 953 adults in 614 families
+```
+
+# Demographic Data
+
+```{r}
+Demo = df |> select(ID,FAMID,PID,Gender,Nativity,w10age,w11age,w12age,contains('EdLvl'),
+             contains('income'))
+head(Demo)
+ExtraAgeCheck = df |> select(ID,FAMID,PID,contains('age'))
+```
+
+## Gender and Nativity
+
+```{r}
+table(Demo$Gender,useNA = "always")
+nrow(Demo |>  filter(!str_detect(Gender, "^[0-9]+(\\.[0-9]+)?$"))) == 0
+
+Demo = Demo |> mutate(Gender = as.numeric(Gender))
+
+
+table(Demo$Nativity,useNA = "always")
+attributes(Demo$Nativity)
+
+Demo = Demo |> mutate(
+  Nativity = as.character(Nativity),
+  Nativity = case_when(
+    Nativity == "3" ~ NA_character_,
+    TRUE ~ Nativity
+  )
+) |> mutate(
+  Nativity = as.numeric(Nativity)
+)
+
+Demo 
+```
+
+## Education Level
+
+```{r}
+Demo |> select('M01EdLvl_Corrected',
+               'M08EdLvl_Corrected')
+```
+
+```{r}
+Demo = Demo |> 
+  mutate(MEdLvl = coalesce(M08EdLvl_Corrected, M01EdLvl_Corrected),
+         DEdLvl = coalesce(D08EdLvl_Corrected, D01EdLvl_Corrected))
+
+Demo = Demo |> select(-c(M08EdLvl_Corrected,M01EdLvl_Corrected,D08EdLvl_Corrected,D01EdLvl_Corrected))
+
+Demo = Demo |>  mutate(EdLvl = case_when(
+    PID < 30 ~ MEdLvl,
+    PID > 29  ~ DEdLvl,
+    TRUE ~ NA_real_
+  )) |> select(-MEdLvl,-DEdLvl)
+
+Demo
+```
+
+## Income Level
+
+```{r}
+#income is estimated household income. 
+#either the mom or the dad reports it, but not both
+#going to take the average of mom/dad columns for w10,w11,12.
+Income = Demo |> select(ID,contains('income'))
+Income = Income |> mutate(MeanMomIncome = rowMeans(cbind(m10income, m11INCOME, m12INCOME), na.rm = TRUE),
+                      MeanDadIncome = rowMeans(cbind(d10income, d11INCOME, d12INCOME), na.rm = TRUE)) |> 
+                      select(ID,MeanMomIncome,MeanDadIncome)
+
+Income = Income |> mutate(Income = coalesce(MeanMomIncome,MeanDadIncome)) |> select(ID,Income)
+
+```
+
+## Ages
+
+```{r}
+Ages = df |> select(ID,contains('age'))
+```
+
+```{r}
+W11AgeDiffs = Ages |> select(contains('age')) - Ages$w11age
+
+
+MeanW11AgeDiffs = colMeans(W11AgeDiffs,na.rm=T)
+MeanW11AgeDiffs
+
+
+UpdateToW11AgesFromW10 = Ages |> filter(is.na(w11age) & !is.na(w10age))
+
+UpdateToW11AgesFromW10  = UpdateToW11AgesFromW10 |> mutate(w11age = w10age + -MeanW11AgeDiffs[['w10age']]) |> select(ID,w11age)
+
+Ages2 = left_join(Ages,UpdateToW11AgesFromW10 ,by='ID')
+
+Ages = Ages2 |> mutate(newW11Age = coalesce(w11age.x, w11age.y))
+
+
+UpdateToW11AgesFromW12 = Ages  |> filter(is.na(newW11Age) & !is.na(w12age))
+
+UpdateToW11AgesFromW12  = UpdateToW11AgesFromW12 |> mutate(w11agefrom12 = w12age + -MeanW11AgeDiffs[['w12age']]) |> select(ID,w11agefrom12)
+
+Ages3 = left_join(Ages,UpdateToW11AgesFromW12  ,by='ID')
+Ages = Ages3 |>  mutate(W11AGE = coalesce(newW11Age, w11agefrom12))
+
+FilledW11Ages = Ages |> select(ID,W11AGE)
+
+miss_var_summary(left_join(PersonalityFacets,FilledW11Ages,by='ID'))
+
+# One participant in the analytic sample (MissingAgeID) has no recorded age at Waves 10-12. Their
+# Wave 11 age (MissingAgeW11Value) is their Wave 9 age shifted by the mean Wave 9 to Wave 11 age gap
+# (MeanW11AgeDiffs[['w09age']]).
+FilledW11Ages= FilledW11Ages |> 
+  mutate(W11AGE = if_else(ID == MissingAgeID, MissingAgeW11Value, W11AGE))
+
+
+```
+
+## Final Demographic Dataframe
+
+Need to use successive left joins so that missing keys aren't propagated.
+
+```{r}
+Demo = Demo |> select(ID,Gender,Nativity,EdLvl)
+
+PersonalityDemo  = left_join(PersonalityFacets,Demo,by='ID')
+PersonalityDemo  = left_join(PersonalityDemo,Income,by='ID') 
+PersonalityDemo  = left_join(PersonalityDemo,FilledW11Ages,by='ID') 
+
+PersonalityDemo 
+PersonalityDemo |> select(ID,Gender,W11AGE,Nativity,EdLvl,Income)
+
+naniar::miss_var_summary(PersonalityDemo)
+```
+
+```{r}
+attributes(df$Gender)
+```
+
+# Risk Factor Data
+
+```{r}
+mdrf_orig<-read_sav(RiskFactorFile) #this is the modifiable dementia risk factors dataset 
+mdrf_update<-read_sav(RiskFactorUpdateFile) #this is an update to the modifiable dementia risk factors dataset 
+missing_item<-read_sav(MissingMemoryItemFile) #this is a memory item that was missing from the original dataset (d12cogd02)
+missing_physact <- read_sav(PhysicalActivityFile) # this is physical activity items in waves 11 and 12
+extra_smoking_data = read_sav("../../Data/W12 Interview Data--LONG FORMAT (4-26-25).sav")
+```
+
+```{r}
+head(mdrf_orig)
+head(mdrf_update)
+```
+
+```{r}
+# Columns that appear in both files; they are dropped from the update before joining.
+
+duplicate_cols <- c("FAMID", "PID", "m01hlth01", "m03hlth01", "m05hlth01", "m07hlth01", 
+                    "d01hlth01", "d03hlth01", "d05hlth01", "d07hlth01", "m01hlth23", 
+                    "m03hlth23", "m05hlth23", "m07hlth23", "d01hlth23", "d03hlth23", 
+                    "d05hlth23", "d07hlth23")
+
+# Left join and select only unique columns from mdrf_update
+mdrf <- mdrf_orig  |> 
+  left_join(mdrf_update  |>  select(-any_of(duplicate_cols)), by = "ID")
+
+head(mdrf)
+```
+
+```{r}
+mdrf = mdrf |> filter(PID>10) # adults only (children have a PID of 10)
+
+```
+
+```{r}
+#recode for gender based on the PID
+mdrf = mdrf |> mutate(gender = case_when(PID<30 ~ 1, #mothers = 1, consistent with above
+                                  PID>29 ~ 2,
+                                   TRUE ~ NA_real_
+                                  ))
+
+# One participant's (DuplicatedRecordID) mother-report columns at Waves 10-12 duplicate another
+# participant's data, so they are set to missing.
+mdrf = mdrf %>% 
+  mutate(across(starts_with(c("m10", "m11", "m12")),
+                ~if_else(ID == DuplicatedRecordID, NA, .)))
+```
+
+```{r}
+# Check that the mother and father columns are mutually exclusive
+present = \(x) !is.na(x) & as.character(x) != ""
+m_cols = grep("^m\\d", names(mdrf), value = TRUE)
+tibble(m = m_cols, d = sub("^m", "d", m_cols)) |>
+  filter(d %in% names(mdrf)) |>
+  mutate(both = map2_int(m, d, \(a, b) sum(present(mdrf[[a]]) & present(mdrf[[b]])))) |>
+  filter(both > 0)
+```
+
+## Alcohol Use
+
+```{r}
+ALC = mdrf |> select(contains("alco"))
+
+
+colnames(ALC)
+attributes(mdrf$m11alco01) #"During the past year, did you ever drink alcoholic beverages like beer, wine, or liquor? This does not include the use of wine in religious services."
+attributes(mdrf$m11alco02) #"During the past year.... - Did [Field-Defaultpipe], a parent, or other relative ever worry or complain about your drinking?
+attributes(mdrf$m11alco03) #During the past year.... - Did you try to stop drinking but were not able to?"
+attributes(mdrf$m11alco04) #"During the past year.... - Did you attend an Alcoholics Anonymous meeting?"
+attributes(mdrf$m11alco05) #"During the past year.... - Did your drinking create problems between you and [Field-Defaultpipe], a parent, or other relative?"
+attributes(mdrf$m11alco06) #Did you get into trouble at work because of your drinking?"
+attributes(mdrf$m11alco07) #Did you neglect your obligations, your family, or your work for two or more days in a row because you were drinking?"
+attributes(mdrf$m11alco08) #"During the past year.... - Did you go to anyone for help about your drinking?"
+attributes(mdrf$m11alco09) #"During the past year.... - Did you spend time in a hospital because of your drinking?"
+attributes(mdrf$m11alco10) #Were you arrested for drunken driving?"
+attributes(mdrf$m11alco11)  #Were you arrested, even for a few hours, because of drunken behavior?"
+attributes(mdrf$m11alco12) #Did you think you were an alcoholic?"
+attributes(mdrf$m11alco13) #"During the past year, on the days you drank alcohol, how many beers, glasses of wine or wine coolers, or shots of liquor did you usually drink per day?"
+attributes(mdrf$m11alco14) #"During the past year, how many times have you had four or more beers, glasses of wine or wine coolers, or shots of liquor in a row, within a few hours?
+attributes(mdrf$m11alco15) #"During the past year, how many times have you had five or more beers, glasses of wine or wine coolers, or shots of liquor in a row, within a few hours?
+```
+
+```{r}
+Alcohol = mdrf |> select(ID,FAMID, gender, PID, contains("alco14"), contains("alco15"))
+colnames(Alcohol)
+head(Alcohol)
+```
+
+```{r}
+LongAlcohol = Alcohol |> 
+  mutate(across(contains('alco'), as.character)) |> 
+  pivot_longer(
+    cols = contains('alco'),
+    names_to = "variable",
+    values_to = "value")
+LongAlcohol
+```
+
+```{r}
+LongAlcohol  = LongAlcohol  |> mutate(
+    value = na_if(value, "")
+  )
+
+
+#trim whitespace both on sides and long runs of spaces within:
+LongAlcohol = LongAlcohol |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+
+LongAlcohol  |>  filter(!str_detect(value, "^[0-9]+$")) |> arrange(value)
+
+
+LongAlcohol = LongAlcohol |> mutate(value = as.numeric(value))
+```
+
+```{r}
+# Responses are on a 1-5 scale; values above 5 are treated as missing.
+LongAlcohol =LongAlcohol |> mutate(
+                  value = case_when(value > 5 ~ NA_real_,
+                                    TRUE ~ value))
+
+WideAlcohol = pivot_wider(LongAlcohol, 
+                          id_cols = c(ID,gender),
+                          names_from = variable, values_from = value)
+WideAlcohol
+```
+
+```{r}
+# Heavy drinking is asked about 4+ drinks for women (alco14) and 5+ drinks for men (alco15).
+WideAlcohol = WideAlcohol |>  mutate(
+    w10alco = ifelse(gender == 2, d10alco15, m10alco14),
+    w11alco = ifelse(gender == 2, d11alco15, m11alco14),
+    w12alco = ifelse(gender == 2, d12alco15, m12alco14)) |> mutate(AlcoholUsage = rowMeans(cbind(w10alco,w11alco,w12alco), na.rm = TRUE))
+
+WideAlcohol  = WideAlcohol |> select(ID,AlcoholUsage)
+WideAlcohol 
+```
+
+## BMI
+
+Height is resolved from the measured values (Waves 10, 12, and 13) and earlier self-reports; weight is averaged across Waves 10-12.
+
+### Extra height data (Wave 13)
+
+```{r}
+W13W14HW = haven::read_sav("../../Data/W13-14 Height & Weight (4-22-25).sav")
+head(W13W14HW)
+
+W13Height = W13W14HW |> select(FAMID,contains('13hlth06'))
+W13Height
+
+
+W13Height  = W13Height |> mutate(m13hlth06 = na_if(m13hlth06,""),
+                        d13hlth06= na_if(d13hlth06,""))
+
+
+W13Height |>  filter(!str_detect(m13hlth06, "^[0-9]+(\\.[0-9]+)?$"))
+W13Height |>  filter(!str_detect(d13hlth06, "^[0-9]+(\\.[0-9]+)?$"))
+W13Height  = W13Height |> select(FAMID,m13hlth06,d13hlth06)
+```
+
+### Height
+
+```{r}
+attributes(mdrf$m01hlth06)
+```
+
+```{r}
+Height = mdrf |> 
+  select(ID,FAMID,PID,contains('hlth06')) 
+W13Height
+Height
+```
+
+Merging the W13 Updated Height data
+
+```{r}
+Height = Height |> 
+  mutate(role = case_when(
+    PID > 10 & PID < 30 ~ "mother",
+    PID > 29 ~ "father",
+    TRUE ~ "other"
+  ))
+
+W13Height_long = W13Height |> 
+  select(FAMID,m13hlth06,d13hlth06) |> 
+  pivot_longer(
+    cols = c(m13hlth06,d13hlth06),
+    names_to = "variable",
+    values_to = "W13height"
+  ) |> 
+  mutate(
+    role = case_when(
+      variable == "m13hlth06" ~ "mother",
+      variable == "d13hlth06" ~ "father",
+      TRUE ~ NA_character_
+    )
+  )
+
+```
+
+```{r}
+AllHeights = left_join(Height,W13Height_long, by = c("FAMID", "role"))
+AllHeights  = AllHeights |>  select(-role,-variable)
+AllHeights  =  AllHeights |> rename(w13hlth06=W13height)
+```
+
+```{r}
+LongHeight = AllHeights|> 
+  mutate(across(contains('hlth06'), as.character)) |> 
+  pivot_longer(
+    cols = contains('hlth06'),
+    names_to = "variable",
+    values_to = "value")
+LongHeight
+LongHeight  = LongHeight |> select(-PID)
+LongHeight 
+```
+
+```{r}
+LongHeight = LongHeight |> mutate(
+    value = na_if(value, "")
+  )
+
+LongHeight = LongHeight  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongHeight = LongHeight|> mutate(value = case_when(
+              value == "60 inches 8" ~ "68",
+              value == "61”" ~ "61",
+              value == 	"6’5”" ~ "77",
+              value == "70”" ~ "70",
+              TRUE ~ value)) 
+
+LongHeight|>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+
+```
+
+```{r}
+LongHeight = LongHeight |> mutate(value=case_when(
+                    value == '0' ~ NA_character_,
+                    TRUE ~ value
+))
+LongHeight = LongHeight |>  mutate(value = as.numeric(value))
+```
+
+```{r}
+LongHeight |> filter(value>80 | (value<40 & value>0))
+#this is good to know but we will use a voting procedure below
+```
+
+```{r}
+WideHeight = pivot_wider(LongHeight,id_cols = ID, names_from = variable, values_from = value)
+WideHeight
+```
+
+```{r}
+WideHeight = WideHeight |> mutate(w01hlth06 = coalesce(m01hlth06, d01hlth06),
+                 w03hlth06 = coalesce(m03hlth06, d03hlth06),
+                 w05hlth06 = coalesce(m05hlth06, d05hlth06),
+                 w07hlth06 = coalesce(m07hlth06, d07hlth06),
+                 w08hlth06 = coalesce(m08hlth06, d08hlth06),
+                 w09hlth06 = coalesce(m09hlth06, d09hlth06),
+                 w10hlth06 = coalesce(m10hlth06, d10hlth06),
+                 w11hlth06 = coalesce(m11hlth06, d11hlth06),
+                 w12hlth06 = coalesce(m12hlth06, d12hlth06)) |>
+                   select(ID,contains('w'))
+
+head(WideHeight )
+colnames(WideHeight)
+WideHeight
+WideHeight = WideHeight |> mutate(across(everything(), function(x) as.numeric(x)))
+
+WideHeight |> mutate(W12W10Discrepency = w12hlth06 - w10hlth06) |> arrange(W12W10Discrepency) |> select(w08hlth06,w09hlth06,w10hlth06,w11hlth06,w12hlth06,w13hlth06,W12W10Discrepency)
+
+
+```
+
+```{r}
+HeightResolver <- function(w10, w12, w13,
+                           T1_TwoOfThreeVotingTolerance = 1,
+                           T2_AllThreeMedianTolerance = 3,
+                           self_reports = NULL) {
+  
+  measured <- c(w10, w12, w13)
+  measured <- measured[!is.na(measured)]
+  self_reports <- self_reports[!is.na(self_reports)]
+  
+  #Tier 0: if no data, return NA
+  if (length(measured) == 0 && length(self_reports) == 0) return(NA_real_)
+  
+  #Tier 0.5: No measured values, but all self-reports agree exactly
+  if (length(measured) == 0 && length(self_reports) > 0) {
+    if (length(unique(self_reports)) == 1) {
+      return(self_reports[1])
+    }
+  }
+  
+  # Tier 1: All measured values agree exactly
+  if (length(measured) >= 2 && length(unique(measured)) == 1) {
+    return(measured[1])
+  }
+  
+  # Tier 2: Two of three measured values agree within tolerance; take the mean of the two
+  if (length(measured) >= 2) {
+    pairwise_diff <- abs(outer(measured, measured, "-"))
+    close <- pairwise_diff < T1_TwoOfThreeVotingTolerance & upper.tri(pairwise_diff)
+    if (any(close)) {
+      idx <- unique(as.vector(which(close, arr.ind = TRUE)))
+      return(mean(measured[idx]))
+    }
+  }
+  
+  # Tier 3: All three measured differ but within acceptable spread; take the mean of the three
+  if (length(measured) == 3 && (max(measured) - min(measured)) < T2_AllThreeMedianTolerance) {
+    return(mean(measured,na.rm=T))
+  }
+
+  # Tier 4: Combine mean of measured and median of self-reports
+  # take mean of a) mean of measured data, and median of self-reports
+  if (length(measured) > 0 && length(self_reports) > 0) {
+    return(mean(c(mean(measured), median(self_reports))))
+  }
+
+  # Tier 5: Fallback to mean of all available height values
+  all_values <- c(measured, self_reports)
+  return(mean(all_values, na.rm = TRUE))
+}
+
+  
+WH =  WideHeight |> 
+  rowwise() |> 
+  mutate(
+    FinalHeight = HeightResolver(
+      w10hlth06, w12hlth06, w13hlth06,
+      T1_TwoOfThreeVotingTolerance = 1,
+      T2_AllThreeMedianTolerance = 3,
+      self_reports = c_across(c(w01hlth06, w03hlth06, w05hlth06, w07hlth06, w08hlth06, w09hlth06,w11hlth06))
+    )
+  ) |> 
+  ungroup() 
+WH
+FinalHeight = WH |> select(ID,FinalHeight)
+```
+
+### Weight
+
+```{r}
+attributes(mdrf$m01hlth07 )
+```
+
+```{r}
+Weight = mdrf |> 
+  select(ID,FAMID,PID,contains('hlth07'))
+
+LongWeight = Weight|> 
+  mutate(across(contains('hlth07'), as.character)) |> 
+  pivot_longer(
+    cols = contains('hlth07'),
+    names_to = "variable",
+    values_to = "value")
+
+LongWeight = LongWeight |> mutate(
+    value = na_if(value, "")
+  )
+
+
+LongWeight = LongWeight  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongWeight |> filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+
+
+LongWeight = LongWeight |> mutate(value = case_when(
+              value == "120 dad says he has never weighed himself so he's not sure how much he weights" ~ "120",
+              value == "149lbs" ~ "149",
+              value == 	"185l" ~ "185",
+              value == "190-200" ~ "195",
+              value == "217. 7" ~ "217.7",
+              value == "skipped question" ~  NA_character_,
+              TRUE ~ value))
+LongWeight |> filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+```
+
+```{r}
+LongWeight  = LongWeight |> mutate(value = as.numeric(value))
+
+LongWeight |> filter(value>1000)
+
+LongWeight = LongWeight |> mutate(value = case_when(value > 9000 ~ NA_real_,
+                                       value == 1400 ~ 140, #most likely a mistype
+                                       value == 0 ~ NA_real_,
+                                       TRUE ~ value))
+
+LongWeight |> filter(value>1000)
+LongWeight 
+```
+
+```{r}
+WideWeight = pivot_wider(LongWeight,id_cols = ID,names_from = variable,values_from = value)
+
+```
+
+```{r}
+WideWeight = WideWeight |> mutate(w01hlth07 = coalesce(m01hlth07, d01hlth07),
+                 w03hlth07 = coalesce(m03hlth07, d03hlth07),
+                 w05hlth07 = coalesce(m05hlth07, d05hlth07),
+                 w07hlth07 = coalesce(m07hlth07, d07hlth07),
+                 w08hlth07 = coalesce(m08hlth07, d08hlth07),
+                 w09hlth07 = coalesce(m09hlth07, d09hlth07),
+                 w10hlth07 = coalesce(m10hlth07, d10hlth07),
+                 w11hlth07 = coalesce(m11hlth07, d11hlth07),
+                 w12hlth07 = coalesce(m12hlth07, d12hlth07)) |>
+                   select(ID,contains('w'))
+WideWeight
+```
+
+```{r}
+WideWeight = WideWeight |>  mutate(
+    MeanWeightW10W12 = rowMeans(
+      across(c(w10hlth07, w11hlth07, w12hlth07)),
+      na.rm = TRUE
+    )
+  ) 
+WideWeight
+WideWeight = WideWeight |> select(ID,MeanWeightW10W12)
+
+#3 people have personality data from w10-12 but not weight data.
+WeightNAMask = is.na(left_join(PersonalityFacets,WideWeight,by='ID') |> select(MeanWeightW10W12))
+WeightTest = left_join(PersonalityFacets,WideWeight,by='ID')
+
+WeightTest |> 
+  filter(is.na(MeanWeightW10W12))
+#let's keep these as missing.
+```
+
+### BMI
+
+```{r}
+BMI = left_join(FinalHeight,WideWeight,by='ID')
+BMI = BMI |> mutate(BMI = (MeanWeightW10W12/(FinalHeight^2))*703) |> select(ID,BMI)
+BMI
+```
+
+## Depressive Symptoms
+
+```{r}
+Depression = mdrf |> select(ID,FAMID,PID,contains('masq'))
+head(Depression)
+attributes(Depression$m01masq01)
+
+
+LongDepression = Depression |> 
+  mutate(across(contains('masq'), as.character)) |> 
+  pivot_longer(
+    cols = contains('masq'),
+    names_to = "variable",
+    values_to = "value")
+
+
+LongDepression = LongDepression  |> mutate(
+    value = na_if(value, "")
+  )
+
+#trim whitespace both on sides and long runs of spaces within:
+LongDepression =LongDepression |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongDepression  |>  filter(!str_detect(value, "^[0-9]+$")) |> arrange(value)
+
+LongDepression|> filter(!is.na(value))  |>
+  filter(! value %in% c('1','2','3','4')) 
+
+LongDepression  = LongDepression  |> mutate(value = as.numeric(value))
+LongDepression 
+WideDepression = pivot_wider(LongDepression, id_cols = ID, names_from = variable, values_from = value)
+head(WideDepression)
+colnames(WideDepression)
+```
+
+```{r}
+# Reverse items 8-13 (Waves 10-12 only, the waves used here).
+masq_ReversalNumbers = c(8,9,10,11,12,13)
+masq_ReversalNumbers = sprintf("%02d", masq_ReversalNumbers)
+
+Persons=c("m","d")
+Waves=c("10","11","12")
+masq_ReversalItemGrid =  expand.grid(
+  person = Persons,
+  wave = Waves,
+  name = 'masq',
+  item = masq_ReversalNumbers,
+  stringsAsFactors = FALSE
+)
+
+masq_ReversalItemGrid$ToBeReversed = do.call(paste0, masq_ReversalItemGrid)
+WideDepression[masq_ReversalItemGrid$ToBeReversed] = 5 - WideDepression[masq_ReversalItemGrid$ToBeReversed]
+
+
+```
+
+```{r}
+# Mean of the 13 MASQ items at each wave
+DepWaves = WideDepression |>
+  names() |>
+  str_extract("^[MmDd]\\d{2}") |>
+  na.omit() |>
+  unique() |>
+  tolower()
+
+
+DepWavesmeans = DepWaves |>
+  lapply(\(w) {
+    cols = paste0(w, "masq", sprintf("%02d", 1:13))
+    WideDepression |>
+      select(any_of(cols)) |>
+      rowMeans(na.rm = TRUE)
+  }) |>
+  setNames(paste0(DepWaves, "dep_m"))
+
+Dep = WideDepression |>
+  mutate(!!!DepWavesmeans) 
+
+WideDepression= Dep |> select(ID,contains('dep_m'))
+WideDepression
+```
+
+```{r}
+WideDepression= WideDepression |> mutate(w01dep = coalesce(m01dep_m, d01dep_m),
+                 w03dep_m = coalesce(m03dep_m, d03dep_m),
+                 w05dep_m = coalesce(m05dep_m, d05dep_m),
+                 w07dep_m = coalesce(m07dep_m, d07dep_m),
+                 w09dep_m = coalesce(m09dep_m, d09dep_m),
+                 w10dep_m = coalesce(m10dep_m, d10dep_m),
+                 w11dep_m = coalesce(m11dep_m, d11dep_m),
+                 w12dep_m = coalesce(m12dep_m, d12dep_m)) |>
+                   select(ID,contains('w'))
+head(WideDepression)
+WideDepression= WideDepression|> mutate(W10_W12Depression = rowMeans(cbind(w10dep_m,w11dep_m,w12dep_m),na.rm=T)) 
+
+
+WideDepression = WideDepression |> select(ID,W10_W12Depression)
+WideDepression |> select(ID,W10_W12Depression) |> 
+  arrange(W10_W12Depression)
+
+```
+
+## Diabetes
+
+```{r}
+table(mdrf$m12mehi01_14, useNA = "always")
+```
+
+```{r}
+# Code 1 if indicated, 0 if not indicated but the participant took part in Wave 12, else missing.
+# A recorded Wave 12 age is used as the indicator of Wave 12 participation.
+
+attributes(mdrf$m12mehi01_14)
+
+Diabetes = mdrf |> select(ID,FAMID,PID,contains('mehi01_14'))
+Diabetes 
+LongDiabetes = pivot_longer(Diabetes, 
+    cols = contains('mehi01_14'),
+    names_to = "variable",
+    values_to = "value")
+
+
+LongDiabetes =LongDiabetes  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongDiabetes = LongDiabetes|> mutate(
+    value = na_if(value, "")
+  )
+LongDiabetes |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+
+LongDiabetes = LongDiabetes  |> mutate(value = as.numeric(value))
+LongDiabetes 
+WideDiabetes = pivot_wider(LongDiabetes,id_cols = ID, names_from = variable, values_from = value)
+```
+
+### Only mark 0 if 0 is definite
+
+```{r}
+WideDiabetes= WideDiabetes|> mutate(Diabetes= coalesce(m12mehi01_14,d12mehi01_14))
+WideDiabetes
+
+IDsOfW12Age = ExtraAgeCheck |> filter(!is.na(w12age)) |> select(ID)
+IDsOfW12Age 
+
+Diabetes = WideDiabetes |> 
+  mutate(
+    diabetes_flag = case_when(
+      Diabetes == 1                                   ~ 1,
+      is.na(Diabetes) & ID %in% IDsOfW12Age$ID  ~ 0,
+      TRUE                                            ~ NA_real_
+    )
+  )  |> select(ID,diabetes_flag)
+
+```
+
+## Hearing Loss
+
+At Wave 12 (Year 14), participants were read a list of illnesses and asked whether they now have or have ever had each one. Hearing loss was one of them. Coded 1 = hearing loss, 0 = no hearing loss.
+
+```{r}
+
+attributes(mdrf$m12mehi01_16)
+
+HearingLoss = mdrf |> select(ID,FAMID,PID,contains('mehi01_16'))
+
+
+LongHLoss = pivot_longer(HearingLoss, 
+    cols = contains('mehi01_16'),
+    names_to = "variable",
+    values_to = "value")
+
+
+LongHLoss =LongHLoss  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongHLoss  = LongHLoss |> mutate(
+    value = na_if(value, "")
+  )
+
+LongHLoss
+```
+
+```{r}
+LongHLoss  |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+
+LongHLoss = LongHLoss |> mutate(value = as.numeric(value))
+
+WideHLoss = pivot_wider(LongHLoss,id_cols=ID, names_from = variable, values_from = value)
+
+HearingLoss = WideHLoss|> mutate(HearingLoss = coalesce(m12mehi01_16,d12mehi01_16))
+
+HearingLoss = HearingLoss |> 
+  mutate(
+    HearingLoss_flag = case_when(
+      HearingLoss == 1                                   ~ 1,
+      is.na(HearingLoss) & ID %in%  IDsOfW12Age$ID   ~ 0,
+      TRUE                                            ~ NA_real_
+    )
+  )
+
+HearingLoss = HearingLoss |> select(ID,HearingLoss_flag)
+
+```
+
+## Hypertension
+
+At Wave 12 (Year 14), high blood pressure/hypertension was one of the illnesses on the same list. Coded 1 = hypertension, 0 = no hypertension.
+
+```{r}
+
+attributes(mdrf$m12mehi01_20)
+
+Hypertension = mdrf |> select(ID,FAMID,PID,contains('mehi01_20'))
+
+
+LongHypertension= pivot_longer(Hypertension, 
+    cols = contains('mehi01_20'),
+    names_to = "variable",
+    values_to = "value")
+
+
+LongHypertension =LongHypertension  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongHypertension  = LongHypertension |> mutate(
+    value = na_if(value, "")
+  )
+
+LongHypertension |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+LongHypertension |> arrange(value)
+
+
+```
+
+```{r}
+LongHypertension = LongHypertension |> mutate(value = as.numeric(value))
+
+WideLongHypertension= pivot_wider(LongHypertension, 
+                                  id_cols = ID,
+                                  names_from = variable,
+                                  values_from = value)
+
+Hypertension = WideLongHypertension |> mutate(Hypertension = coalesce(m12mehi01_20,d12mehi01_20))
+Hypertension  = Hypertension |> 
+  mutate(
+    Hypertension_flag = case_when(
+      Hypertension == 1                                   ~ 1,
+      is.na(Hypertension) & ID %in%  IDsOfW12Age$ID  ~ 0,
+      TRUE                                            ~ NA_real_
+    )
+  ) |> select(ID,Hypertension_flag)
+
+
+```
+
+## WHO Physical Activity
+
+At Wave 12 (Year 14), total minutes of physical activity came from the hours and minutes items of the WHO Global Physical Activity Questionnaire (`wpaq03a`, `wpaq03b`). The global rating (next section) is the mean of two items asked at Waves 11 and 12, rated from 1 (never) to 4 (often). Neither variable is reverse-scored (see Deviations From Preregistration in the Supplemental Materials).
+
+```{r}
+WPAQ = mdrf |> select(ID,FAMID,PID,contains('wpaq'))
+colnames(WPAQ)
+attributes(WPAQ$m12wpaq01)
+attributes(WPAQ$m12wpaq02)
+attributes(WPAQ$m12wpaq03a)
+attributes(WPAQ$m12wpaq03b)
+attributes(WPAQ$m12wpaq04)
+attributes(WPAQ$m12wpaq05)
+attributes(WPAQ$d12wpaq08)
+```
+
+```{r}
+pa_cols <- grep("^[md]12wpaq", names(WPAQ), value = TRUE)
+
+LongWPAQ = WPAQ |> 
+  zap_labels()  |>  mutate(across(all_of(pa_cols), as.character)) |> 
+  pivot_longer(
+    cols      = all_of(pa_cols),
+    names_to  = "variable",
+    values_to = "value")
+
+LongWPAQ  = LongWPAQ |> mutate(
+    value = na_if(value, "")
+  )
+
+#trim whitespace both on sides and long runs of spaces within:
+LongWPAQ = LongWPAQ  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongWPAQ |>  filter(!str_detect(value, "^[0-9]+$")) |> arrange(value)
+
+
+```
+
+### Handle NAs
+
+```{r}
+NA_Mapping = c(
+  "NA",
+  "N/A",
+  "Na",
+  "N-a",
+  "N/a",
+  " N/A",
+  "No",
+  "N/",
+  "nA",
+  "n/a",
+  "n/ap",
+  "n@",
+  "na",
+  "n-a")
+
+LongWPAQ  = LongWPAQ |> 
+  mutate(
+    value = case_when(
+      value %in% NA_Mapping  ~ NA_character_,
+      TRUE ~ value
+    )
+  )
+
+LongWPAQ  |>  filter(!str_detect(value, "^[0-9]+$")) |> 
+  filter(str_detect(value,'-'))
+```
+
+### Handle ranges and other things
+
+```{r}
+# Normalize "o"/"O" typos to "0". Dash ranges such as "30-60" are converted to their
+# midpoint further below by parse_dash_range().
+LongWPAQ = LongWPAQ |> 
+  mutate(
+    value = case_when(
+      str_detect(value, "^[oO]$") ~ "0",
+      TRUE ~ value
+    )
+  )
+
+# Diagnostic: rows that are not already numeric and not pure num-num ranges
+LongWPAQ |> 
+  filter(
+    !str_detect(value, "^[0-9]+(\\.[0-9]+)?$"),
+    !str_detect(value, "^[0-9]+(\\.[0-9]+)?-[0-9]+(\\.[0-9]+)?$")
+  ) |> 
+  arrange(value)
+```
+
+```{r}
+attributes(mdrf$m12wpaq10a)
+```
+
+```{r}
+LastMapping = c(
+  "1 day"="1",
+  "one"="1",
+  "4 days"="4",
+  "m0"=NA_character_,
+  "30 min"=".5",
+  "2 a month"=".5",
+  "1 a week"="1",
+  "no"=NA_character_,#more likely that this is a typo rather than a refusal
+  "5 days"="5",
+  "2x a day"="1",
+  "6 days"="6",
+  "go to the park"=NA_character_,
+  "1 a month"=".25",
+  "p0"=NA_character_,
+  "p"=NA_character_,
+  "3-5 days when it’s not cold outside"="3",
+  "n/"=NA_character_,
+  "almost all day"="8")
+
+
+LongWPAQ = LongWPAQ  |> 
+  mutate(
+    value = recode(
+      as.character(value),
+      !!!LastMapping,
+      .default = as.character(value)
+    ))
+
+LongWPAQ  =LongWPAQ |> mutate(numericvalue = parse_dash_range(value))
+
+LongWPAQ = LongWPAQ |> select(-FAMID,-PID)
+
+
+CleanWPAQ  = LongWPAQ |>  pivot_wider(
+  id_cols= ID,
+    names_from = variable,
+    values_from = numericvalue
+  ) |> select(ID,contains('wpaq'))
+CleanWPAQ 
+```
+
+### Convert WPAQ3a and 3b to total minutes
+
+```{r}
+TotalMinutes = CleanWPAQ |> select(ID,contains('paq03')) |> mutate(across(contains('03a'), ~ .x * 60))
+
+safe_row_sum <- function(x, y) {
+  if (is.na(x) & is.na(y)) return(NA_real_)
+  sum(c(x, y), na.rm = TRUE)
+}
+
+WPAQTotalMinutes <- TotalMinutes |> 
+  rowwise() |> 
+  mutate(
+    m12TotalMinutes = safe_row_sum(m12wpaq03a, m12wpaq03b),
+    d12TotalMinutes = safe_row_sum(d12wpaq03a, d12wpaq03b)
+  ) |> 
+  ungroup()    
+
+WPAQTotalMinutes = WPAQTotalMinutes |> 
+  select(ID,m12TotalMinutes,d12TotalMinutes) |> 
+  mutate(PhysicalActTotalMinutes=coalesce(m12TotalMinutes,d12TotalMinutes)) |> select(ID,PhysicalActTotalMinutes)
+# Values above 12 hours (see the note to Table 1 in the manuscript)
+WPAQTotalMinutes |> filter(PhysicalActTotalMinutes>60*12)
+```
+
+## Global Physical Activity Rating
+
+The variable is named `GlobalInactivity`, but it is not reverse-scored: higher values mean more physical activity.
+
+```{r}
+attributes(missing_physact$m11hlth15) #"How often do you get physical exercise on your job?"
+attributes(missing_physact$m11hlth16) #"How often do you get physical exercise that is not related to your job?"
+
+ GlobalPhysicalInactivity = missing_physact |> mutate(w11health15 = coalesce(m11hlth15, d11hlth15),
+                 w12health15 = coalesce(m12hlth15, d12hlth15),
+                 w11health16 = coalesce(m11hlth16, d11hlth16),
+                 w12health16 = coalesce(m12hlth16, d12hlth16)) |> 
+                   select(ID,FAMID,PID,contains('w'))
+ 
+ 
+LongGlobalPhysicalInactivity= pivot_longer( GlobalPhysicalInactivity, 
+    cols = contains('health'),
+    names_to = "variable",
+    values_to = "value")
+
+
+LongGlobalPhysicalInactivity =LongGlobalPhysicalInactivity  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongGlobalPhysicalInactivity = LongGlobalPhysicalInactivity |> mutate(
+    value = na_if(value, "")
+  )
+
+LongGlobalPhysicalInactivity |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+LongGlobalPhysicalInactivity  = LongGlobalPhysicalInactivity |> mutate(value=as.numeric(value))
+LongGlobalPhysicalInactivity
+WideGlobalPhysicalInactivity = pivot_wider(LongGlobalPhysicalInactivity,
+                                           id_cols=ID,
+                                           names_from = variable, values_from = value)
+```
+
+```{r}
+
+GlobalInactivity =  WideGlobalPhysicalInactivity|> mutate(GlobalInactivity= rowMeans(cbind(w11health15,w12health15,w11health16,w12health16),na.rm=T)) |> 
+  select(ID,GlobalInactivity) |> arrange(GlobalInactivity)
+
+
+GlobalInactivity 
+```
+
+## Subjective Sleep Quality
+
+```{r}
+SleepQuality = mdrf |> select(ID,FAMID,PID,contains('slee'))
+attributes(mdrf$m12slee01) # "[During the past month] How often did you have trouble falling asleep?"
+attributes(mdrf$m12slee02) #"[During the past month] How often did you have trouble with waking up during the night?"
+attributes(mdrf$m12slee03) #"[During the past month] How often did you have trouble with waking up too early and not being able to fall asleep again?"
+attributes(mdrf$m12slee04) # "[During the past month] How often did you feel really well rested when you woke up in the morning?"
+
+
+LongSleepQuality= pivot_longer( SleepQuality, 
+    cols = contains('slee'),
+    names_to = "variable",
+    values_to = "value")
+
+
+LongSleepQuality =LongSleepQuality  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongSleepQuality = LongSleepQuality |> mutate(
+    value = na_if(value, "")
+  ) 
+
+LongSleepQuality |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+LongSleepQuality = LongSleepQuality |> mutate(value = as.numeric(value))
+
+WideSleepQuality = pivot_wider(LongSleepQuality,id_cols=ID, names_from = variable, values_from = value)
+```
+
+```{r}
+#the 5's below reverse the first three items!
+SleepQuality = WideSleepQuality |> mutate(w12slee01 = 5- coalesce(m12slee01, d12slee01),
+                 w12slee02 = 5- coalesce(m12slee02, d12slee02),
+                 w12slee03 = 5- coalesce(m12slee03, d12slee03),
+                 w12slee04 = coalesce(m12slee04, d12slee04)) |> 
+                   select(ID,contains('w'))
+
+SleepQuality  = SleepQuality |> mutate(SleepQuality= rowMeans(cbind(w12slee01,w12slee02,w12slee03,w12slee04),na.rm=T)) |> select(ID,SleepQuality) |> arrange(SleepQuality)
+
+
+```
+
+## Sleep Quantity
+
+```{r}
+attributes(mdrf$m01hlth11)
+SleepQuantity = mdrf |> select(ID,contains('hlth11'))
+colnames(SleepQuantity)
+```
+
+```{r}
+LongSleepQuantity = SleepQuantity |>
+  mutate(across(contains("hlth11"), as.character))|> 
+  pivot_longer( 
+    cols = contains('hlth11'),
+    names_to = "variable",
+    values_to = "value")
+
+
+LongSleepQuantity =LongSleepQuantity  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+
+LongSleepQuantity = LongSleepQuantity |> mutate(
+    value = na_if(value, "")
+  ) 
+
+LongSleepQuantity  |>  filter(!str_detect(value, "^[0-9]+$")) |> arrange(value)
+```
+
+### Handle non integers
+
+```{r}
+# Pre-clean unit suffixes ("hours", "hr") so the dash parser can handle
+# the bare numeric ranges underneath. Then handle remaining specific cases.
+LongSleepQuantity = LongSleepQuantity |> 
+  mutate(
+    value = str_replace(value, "\\s*hours?$", ""),
+    value = str_replace(value, "\\s*hr$", ""),
+    value = case_when(
+      value == "a lot" ~ NA_character_,
+      TRUE ~ value
+    )
+  )
+
+LongSleepQuantity |> 
+  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$"),
+         !str_detect(value, "^[0-9]+(\\.[0-9]+)?-[0-9]+(\\.[0-9]+)?$"),
+         !is.na(value)) |> 
+  arrange(value)
+```
+
+### Convert to numeric
+
+```{r}
+# parse_dash_range handles "6-7" / "6.5-8" / pure numerics; everything else
+# becomes NA via suppressWarnings(as.numeric()).
+LongSleepQuantity = LongSleepQuantity |> mutate(value = parse_dash_range(value))
+
+WideSleepQuantity =  LongSleepQuantity |>  pivot_wider(
+    id_cols = ID,
+    names_from = variable,
+    values_from = value
+  ) 
+
+
+```
+
+### Wave 12 sleep quantity
+
+```{r}
+# Only the Wave 12 report is used.
+SleepQuantity = WideSleepQuantity |> mutate(
+                 w01hlth11 = coalesce(m01hlth11, d01hlth11),
+                 w03hlth11 =  d03hlth11,
+                 w05hlth11 = coalesce(m05hlth11, d05hlth11),
+                 w07hlth11 = coalesce(m07hlth11, d07hlth11),
+                 w12hlth11 = coalesce(m12hlth11, d12hlth11)) |>
+                   select(ID,contains('w'))
+SleepQuantity  = SleepQuantity |> mutate(SleepQuant = w12hlth11)
+SleepQuantity = SleepQuantity |> select(ID,SleepQuant)
+```
+
+## Smoking Status
+
+### W12 Extra Smoking Data
+
+```{r}
+head(extra_smoking_data )
+attributes(extra_smoking_data$d12cig01) #"During the past year, how many times have you used or tried cigarettes, cigars, or any other tobacco products?"
+#1-Never, 5- Every day, 9 :: refuse
+
+W12SmokingData = extra_smoking_data |> select(ID,contains('12cig01'))
+LongW12SmokingData = pivot_longer(W12SmokingData, 
+    cols = contains('12cig01'),
+    names_to = "variable",
+    values_to = "value")
+table(LongW12SmokingData$value,useNA = "always") 
+LongW12SmokingData |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+
+W12SmokingData |> filter(!is.na(m12cig01) & !is.na(d12cig01))
+W12SmokingData = W12SmokingData |> mutate(w12cig01 = coalesce(m12cig01,d12cig01))
+W12SmokingData = W12SmokingData |> mutate(w12hlth08 = case_when(
+                                        w12cig01 == 1 ~ 0,
+                                        (w12cig01 >1 & w12cig01 <6) ~ 1,
+                                        T ~ NA_real_,
+                                      ))
+
+```
+
+```{r}
+Smoking = mdrf |> select(ID,FAMID,PID,contains('hlth08'))
+
+LongSmoke = Smoking  |> 
+  mutate(across(contains('hlth08'), as.character)) |> 
+  pivot_longer(
+    cols = contains('hlth08'),
+    names_to = "variable",
+    values_to = "value")
+```
+
+### Fix NAs
+
+```{r}
+LongSmoke = LongSmoke |> mutate(
+    value = na_if(value, "")
+  )
+
+#trim whitespace both on sides and long runs of spaces within:
+LongSmoke = LongSmoke  |> 
+  mutate(value = str_squish(value),
+         value = str_to_lower(value))
+LongSmoke   |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+#so the column is all numbers...
+```
+
+```{r}
+LongSmoke = LongSmoke |> mutate(value = as.numeric(value))
+LongSmoke
+```
+
+```{r}
+WideSmoke = LongSmoke |> pivot_wider(id_cols = ID,names_from = variable, values_from = value)
+# m12hlth08 and d12hlth08 are waist circumference at W12, not smoking.
+# Drop them so the intermediate dataframe's column names match their
+# semantic content. The "real" W12 smoking indicator comes in below via
+# the left_join from W12SmokingData (built from cig01 in the LONG-format
+# W12 interview file).
+WideSmoke = WideSmoke |> select(-any_of(c("m12hlth08", "d12hlth08")))
+WideSmoke |> colnames()
+
+
+```
+
+```{r}
+WideSmoke = WideSmoke |> mutate(w01hlth08 = coalesce(m01hlth08, d01hlth08),
+                                w03hlth08 = coalesce(M03hlth08, d03hlth08),
+                                w05hlth08 = coalesce(m05hlth08, d05hlth08),
+                                w07hlth08 = coalesce(m07hlth08, d07hlth08)) |>  select(ID,contains('w'))
+
+
+# Smoking status uses only the Wave 12 past-year tobacco item (w12hlth08 from W12SmokingData).
+WideSmoke = left_join(WideSmoke,W12SmokingData |> select(ID,w12hlth08),by='ID')
+WideSmoke = WideSmoke |> mutate(SmokingStatus = w12hlth08)
+Smoking = WideSmoke |> select(ID,SmokingStatus)
+```
+
+## Social Activity
+
+```{r}
+attributes(mdrf$m12seas01)
+attributes(mdrf$m12seas02)
+attributes(mdrf$m12seas03)
+attributes(mdrf$m12seas04)
+attributes(mdrf$m12seas05)
+attributes(mdrf$m12seas06)
+attributes(mdrf$m12seas08)
+attributes(mdrf$m12seas09)
+attributes(mdrf$m12seas13)
+attributes(mdrf$m12seas18)
+attributes(mdrf$m12seas21)
+```
+
+```{r}
+Social = mdrf |> select(ID,FAMID,PID,contains('seas'))
+
+LongSocial = Social |> pivot_longer(contains('seas'))
+
+LongSocial |>  filter(!str_detect(value, "^[0-9]+(\\.[0-9]+)?$")) |> arrange(value)
+table(LongSocial$value,useNA = "always")
+Social= Social |> 
+  mutate(
+    w12seas01 = coalesce(m12seas01, d12seas01),
+    w12seas02 = coalesce(m12seas02, d12seas02),
+    w12seas03 = coalesce(m12seas03, d12seas03),
+    w12seas04 = coalesce(m12seas04, d12seas04),
+    w12seas05 = coalesce(m12seas05, d12seas05),
+    w12seas06 = coalesce(m12seas06, d12seas06),
+    w12seas08 = coalesce(m12seas08, d12seas08),
+    w12seas09 = coalesce(m12seas09, d12seas09),
+    w12seas13 = coalesce(m12seas13, d12seas13),
+    w12seas18 = coalesce(m12seas18, d12seas18),
+    w12seas21 = coalesce(m12seas21, d12seas21)) |> select(ID,FAMID,PID,contains('w'))
+Social = Social |> mutate(SocialActivity = rowMeans(cbind(w12seas01,w12seas02,w12seas03,w12seas04,w12seas05,w12seas06,w12seas08,w12seas09,w12seas13,w12seas18,w12seas21),na.rm=T)) |> select(ID,SocialActivity) |> arrange(SocialActivity)
+Social = Social |> mutate(SocialActivity = as.numeric(SocialActivity))
+Social
+```
+
+# Combine Risk Factors
+
+```{r}
+
+JoinList =  list(PersonalityDemo,
+  WideAlcohol, BMI, WideDepression,
+  Diabetes, HearingLoss, Hypertension,
+  WPAQTotalMinutes,  GlobalInactivity,
+  SleepQuality, SleepQuantity, Smoking,Social
+)
+
+# Join them all at once, but don't propagate missing keys
+
+
+combined_data <- purrr::reduce(JoinList[-1], left_join, .init = PersonalityDemo, by = "ID")
+
+
+miss_var_summary(combined_data)
+combined_data
+```
+
+## Write to CSV
+
+```{r}
+write.csv(combined_data, "CFP_ML_RiskFactors_10_23_2026.csv", row.names = FALSE)
+combined_data = read.csv("CFP_ML_RiskFactors_10_23_2026.csv")
+anyDuplicated(combined_data$ID)
+```
+
+# Outcomes
+
+## TICS-m (Waves 13 and 14)
+
+```{r}
+# ---- Load W13 cognitive data ----
+dfc = haven::read_sav("../../../CogFunk/DataAndCode/Data//W13 Cognitive data (8-26-24).sav")
+dfc |> head()
+dfc |> select(m13TICSm_score,m13TICSm_impairment) |> distinct()  |> arrange(m13TICSm_score) 
+```
+
+```{r}
+attributes(dfc$m13TICSm_impairment)
+
+```
+
+```{r}
+dfc$m13ImmediateRecall |> head()
+dfc$m13ImmediateRecall |> hist()
+dfc |> summarize(max_val = max(m13ImmediateRecall, na.rm = TRUE)) #9
+```
+
+```{r}
+attributes(dfc$m13DelayedRecall)
+```
+
+```{r}
+dfc$m13DelayedRecall |> head()
+dfc$m13DelayedRecall|> hist()
+dfc |> summarize(max_val = max(m13DelayedRecall, na.rm = TRUE)) #10
+```
+
+```{r}
+attributes(dfc$m13Serial7)
+```
+
+```{r}
+head(dfc$m13Serial7)
+
+dfc$m13Serial7|> hist()
+```
+
+```{r}
+attributes(dfc$m13BackwardCounting)
+
+```
+
+```{r}
+
+head(dfc$m13BackwardCounting)
+
+dfc$m13BackwardCounting|> hist()
+```
+
+```{r}
+attributes(dfc$m13VerbalFluency)
+
+```
+
+```{r}
+head(dfc$m13VerbalFluency)
+
+dfc$m13VerbalFluency|> hist()
+
+```
+
+```{r}
+dfc |> select(c('m13ImmediateRecall',
+                'm13DelayedRecall',
+                'm13Serial7',
+                'm13BackwardCounting',
+                'm13VerbalFluency')) |> cor(use='pairwise.complete.obs')
+```
+
+```{r}
+# Backward counting comes in as a labelled/factor-ish type; coerce for arithmetic.
+dfc = dfc |> 
+  mutate(m13BackwardCounting = as.numeric(m13BackwardCounting),
+         d13BackwardCounting = as.numeric(d13BackwardCounting))
+
+# Collapse mother/father reports into a single wave-13 value per person.
+dfc = dfc |> 
+  mutate(
+    w13ImmediateRecall  = coalesce(m13ImmediateRecall,  d13ImmediateRecall),
+    w13DelayedRecall    = coalesce(m13DelayedRecall,    d13DelayedRecall),
+    w13Serial7          = coalesce(m13Serial7,          d13Serial7),
+    w13BackwardCounting = coalesce(m13BackwardCounting, d13BackwardCounting),
+    w13VerbalFluency    = coalesce(m13VerbalFluency,    d13VerbalFluency),
+    w13Impairment       = coalesce(m13TICSm_impairment, d13TICSm_impairment)
+  ) |> 
+  select(ID, contains("w13"))
+
+dfc |> select(c('w13ImmediateRecall',
+                'w13DelayedRecall',
+                'w13Serial7',
+                'w13BackwardCounting',
+                'w13VerbalFluency')) |> cor(use='pairwise.complete.obs') |> round(2) |> write.csv("CognitiveCompositeTICSIntercorrelations_10_23_2026.csv")
+```
+
+```{r}
+attributes(dfc$w13Impairment)
+table(dfc |> select(contains("Impairment")),useNA = "always")
+
+
+```
+
+```{r}
+# ---- Load W14 cognitive data ----
+w14tics = haven::read_sav("../../Data/W14TICSmData_scored.sav") |> 
+  select(ID, FAMID, PID,
+         immediate_recall, delayed_recall, serial7_dv,
+         backwards_count, verbal_fluency,
+         CIND,dementia)
+
+#W13 flags every score ≤ 11 as impaired, including 6, which is in the dementia range. So W13’s flag means “CIND or dementia,” and the dementia == 1 ~ 1 fix makes W14 match it. The two waves then use the same operationalization: TICS-m ≤ 11
+attributes(w14tics$CIND)
+
+w14Impairment_df = w14tics |>
+  mutate(w14Impairment = case_when(
+    dementia == 1 ~ 1,
+    TRUE          ~ CIND
+  )) 
+
+
+w14Impairment_df
+table(w14Impairment_df |> select(c("CIND",'dementia')),useNA = "always")
+```
+
+```{r}
+
+# ---- CognitiveComposite construction ----
+# (1) take each person's per-task mean across whichever of W13/W14 they have,
+# (2) z-score each task once across the resulting per-person averages,
+# (3) row-mean the z-scored tasks to form CognitiveComposite.
+# This puts every task on a single reference distribution and intentionally
+# collapses across waves -- the composite represents a person's cognitive
+# standing, not a trajectory.
+
+w13_raw = dfc |> 
+  select(ID,
+         ImmediateRecall  = w13ImmediateRecall,
+         DelayedRecall    = w13DelayedRecall,
+         Serial7          = w13Serial7,
+         BackwardCounting = w13BackwardCounting,
+         VerbalFluency    = w13VerbalFluency) |> 
+  mutate(wave = "w13")
+
+w14_raw = w14tics |> 
+  select(ID,
+         ImmediateRecall  = immediate_recall,
+         DelayedRecall    = delayed_recall,
+         Serial7          = serial7_dv,
+         BackwardCounting = backwards_count,
+         VerbalFluency    = verbal_fluency) |> 
+  mutate(wave = "w14")
+
+PerTaskMean = bind_rows(w13_raw, w14_raw) |> 
+  pivot_longer(c(ImmediateRecall, DelayedRecall, Serial7,
+                 BackwardCounting, VerbalFluency),
+               names_to = "task", values_to = "score") |> 
+  group_by(ID, task) |> 
+  summarize(task_mean = mean(score, na.rm = TRUE), .groups = "drop") |> 
+  mutate(task_mean = if_else(is.nan(task_mean), NA_real_, task_mean))
+
+CognitiveCompositeDF = PerTaskMean |> 
+  group_by(task) |> 
+  mutate(z = as.numeric(scale(task_mean))) |> 
+  ungroup() |> 
+  group_by(ID) |> 
+  summarize(CognitiveComposite = mean(z, na.rm = TRUE), .groups = "drop") |> 
+  mutate(CognitiveComposite = if_else(is.nan(CognitiveComposite),
+                                      NA_real_, CognitiveComposite))
+```
+
+```{r}
+# ---- Join outcomes into combined_data ----
+ndf = combined_data |> 
+  left_join(CognitiveCompositeDF,             by = "ID") |> 
+  left_join(dfc |> select(ID, w13Impairment), by = "ID") |> 
+  left_join(w14Impairment_df,                 by = "ID") |> 
+  mutate(ImpairmentComposite = case_when(
+    is.na(w13Impairment) & is.na(w14Impairment) ~ NA_real_,
+    TRUE ~ pmax(w13Impairment, w14Impairment, na.rm = TRUE)
+  )) |> 
+  select(-w13Impairment, -w14Impairment)
+
+combined_data = ndf
+```
+
+```{r}
+combined_data |>
+  summarize(across(c(CognitiveComposite, ImpairmentComposite),
+                   \(x) mean(x, na.rm = TRUE)))
+```
+
+```{r}
+
+vis_miss(ndf )
+gg_miss_upset(ndf )
+miss_var_summary(ndf)
+combined_data = ndf
+```
+
+## Subjective Memory
+
+```{r}
+df |> select(contains('memo'),contains('cog')) |> 
+cor(use='pairwise.complete.obs') |>
+  as.data.frame()
+```
+
+### Item wording and coding
+
+```{r}
+attributes(df$m13memo)
+#First, how would you rate your memory at the present time? Would you say it is excellent, very good, good, fair, or poor?"
+#Excellent =1, Poor == 5
+#1-5, Refusal =9 ## no one refused
+
+
+attributes(df$m14cogm01) #1-4
+#Overall, would you say your memory is Poor ==1, Excellent = 4
+attributes(df$m14cogm03)
+#"Compared to 5 years ago, your memory is 1==Much worse now, 5 == much better now
+
+attributes(df$m14cogd01) #$label
+#[1] "Overall, would you say [QID249-ChoiceTextEntryValue-1]'s memory is...\n\n[Read response options]" Poor = 1 Excellent = 4
+attributes(df$m14cogd03) #"Compared to 5 years ago, [QID249-ChoiceTextEntryValue-1]'s memory is...\n\n[Read response options]" 1==Much worse now, 5 == much better now
+attributes(df$d14cogm01) #"Overall, would you say [QID249-ChoiceTextEntryValue-1]'s memory is...\n\n[Read response options]" poor = 1 excellent = 4
+attributes(df$d14cogm03) #"Compared to 5 years ago, [QID249-ChoiceTextEntryValue-1]'s memory is...\n\n[Read response options]" 1==Much worse now, 5 == much better now
+```
+
+```{r}
+
+df |> 
+  select(m14cogm01, m14cogm03, m14cogd01, m14cogd03) |> 
+  pivot_longer(everything()) |> 
+  ggplot(aes(value)) + 
+  geom_bar() + 
+  facet_wrap(~ name, scales = "free")
+```
+
+### Wave 13 memory
+
+```{r}
+# ---- W13 subjective memory ----
+# m13memo / d13memo: "How would you rate your memory at the present time?"
+# Coded 1 = Excellent ... 5 = Poor. Reverse so higher = better memory,
+# aligning with the W14 "cog" items (1 = Poor, 4 = Excellent).
+
+W13Memory = df |> 
+  filter(PID != 10) |>   # children have a PID of 10; df is already restricted to adults, so this is only a safeguard
+  mutate(w13_CurrentMemory_self = 6 - as.numeric(coalesce(m13memo, d13memo))) |> 
+  select(ID, w13_CurrentMemory_self)
+```
+
+### Wave 14 memory
+
+```{r}
+# ---- W14 subjective memory ----
+# Each respondent rated both themselves and their partner.
+# m14cogm01/03 = mother's rating; d14cogd01/03 = father's rating.
+# The m14cogd* and d14cogm* columns are ratings OF the other parent.
+# cog01 = overall memory (1 = Poor, 4 = Excellent)
+# cog03 = memory compared to 5 years ago (1 = Much worse, 5 = Much better)
+
+W14Memory = df |> 
+  mutate(
+    w14_OverallMemory_self   = coalesce(m14cogm01, d14cogd01),
+    w14_5yrComparison_self   = coalesce(m14cogm03, d14cogd03),
+    w14_OverallMemory_other  = coalesce(m14cogd01, d14cogm01),
+    w14_5yrComparison_other  = coalesce(m14cogd03, d14cogm03)
+  ) |> 
+  select(ID, starts_with("w14_"))
+
+```
+
+### Combining waves
+
+```{r}
+
+# ---- Combine waves and drop rows with no subjective memory data at all ----
+CoalescedMemory = W13Memory |> 
+  inner_join(W14Memory, by = "ID") |> 
+  mutate(FAMID = as.integer(str_sub(as.character(ID), 1, 4))) |> 
+  filter(!if_all(c(w13_CurrentMemory_self,
+                   w14_OverallMemory_self,
+                   w14_5yrComparison_self,
+                   w14_OverallMemory_other,
+                   w14_5yrComparison_other), is.na))
+
+```
+
+```{r}
+
+# ---- Build partner ratings via self-join on (FAMID, role) ----
+# Each person's "_other" columns hold THEIR rating of the spouse.
+# To get the PARTNER'S rating of the focal person, we join the spouse's
+# _other columns back onto this row.
+#
+# Self-join (vs. lead/lag on a sorted frame) correctly handles families
+# with multiple moms or multiple dads (remarriage cases). When a family
+# has >1 person in a role, their _other ratings are averaged within role
+# before being assigned to the spouse -- the simplest defensible
+# aggregation absent wave-of-marriage information.
+
+other_cols = names(CoalescedMemory) |> str_subset("_other$")
+
+# PID was dropped earlier; recover from ID (= FAMID*100 + PID).
+# PIDs 20-22 = mothers, 30-32 = fathers.
+CoalescedMemory = CoalescedMemory |> 
+  mutate(PID_recovered = as.integer(ID) %% 100,
+         role          = if_else(PID_recovered < 30, "mother", "father"),
+         partner_role  = if_else(PID_recovered < 30, "father", "mother"))
+
+partner_tbl = CoalescedMemory |> 
+  select(FAMID, role, all_of(other_cols)) |> 
+  group_by(FAMID, role) |> 
+  summarize(across(all_of(other_cols), \(x) mean(x, na.rm = TRUE)),
+            .groups = "drop") |> 
+  rename_with(\(nm) str_replace(nm, "_other$", "_partner"),
+              all_of(other_cols))
+
+CoalescedMemory = CoalescedMemory |> 
+  left_join(partner_tbl, by = c("FAMID" = "FAMID", "partner_role" = "role")) |> 
+  select(-partner_role, -PID_recovered, -role) |> 
+  # mean() over an empty set returns NaN; convert to NA so downstream
+  # missingness logic behaves correctly.
+  mutate(across(ends_with("_partner"),
+                \(x) if_else(is.nan(x), NA_real_, x)))
+```
+
+```{r}
+# ---- Build the subjective memory composite ----
+# Items use mixed response scales:
+#   w13_CurrentMemory_self     : 1-5 (reversed so higher = better)
+#   w14_OverallMemory_self     : 1-4 (Poor -> Excellent)
+#   w14_5yrComparison_self     : 1-5 (Much worse -> Much better)
+#   w14_OverallMemory_partner  : 1-4
+#   w14_5yrComparison_partner  : 1-5
+#
+# To avoid the wider-range items contributing disproportionate variance to
+# the composite, each item is z-scored across persons before averaging.
+# Self and partner perspectives are then weighted equally as vantage points
+# (rather than weighting by item count: 3 self items vs. 2 partner items).
+
+SubjectiveMemory = CoalescedMemory |> 
+  mutate(across(c(w13_CurrentMemory_self,
+                  w14_OverallMemory_self,
+                  w14_5yrComparison_self,
+                  w14_OverallMemory_partner,
+                  w14_5yrComparison_partner),
+                \(x) as.numeric(scale(x)),
+                .names = "z_{.col}")) |> 
+  mutate(
+    SelfRatedMemoryComposite  = rowMeans(pick(z_w13_CurrentMemory_self,
+                                              z_w14_OverallMemory_self,
+                                              z_w14_5yrComparison_self),
+                                         na.rm = TRUE),
+    OtherRatedMemoryComposite = rowMeans(pick(z_w14_OverallMemory_partner,
+                                              z_w14_5yrComparison_partner),
+                                         na.rm = TRUE),
+    SubjectiveMemoryComposite = rowMeans(pick(SelfRatedMemoryComposite,
+                                              OtherRatedMemoryComposite),
+                                         na.rm = TRUE)
+  ) |> 
+  # NaN from rowMeans on all-NA rows -> NA
+  mutate(across(c(SelfRatedMemoryComposite,
+                  OtherRatedMemoryComposite,
+                  SubjectiveMemoryComposite),
+                \(x) if_else(is.nan(x), NA_real_, x))) |> 
+  select(ID,
+         SubjectiveMemoryComposite,
+         SelfRatedMemoryComposite,
+         OtherRatedMemoryComposite)
+```
+
+```{r}
+cor(SubjectiveMemory$SelfRatedMemoryComposite,
+    SubjectiveMemory$OtherRatedMemoryComposite,
+    use = "pairwise.complete.obs")
+
+
+# Keep only the overall composite
+SubjectiveMemory = SubjectiveMemory |> select(ID,SubjectiveMemoryComposite)
+```
+
+# Final Dataset
+
+```{r}
+
+Final = left_join(combined_data,SubjectiveMemory,by="ID")
+colnames(Final)
+Final = Final |> select(-c(immediate_recall,delayed_recall,serial7_dv,backwards_count,verbal_fluency,CIND,dementia))
+Final = Final |> select(-c(FAMID,PID))
+```
+
+```{r}
+vis_miss(Final)
+gg_miss_upset(Final)
+miss_var_summary(Final)
+```
+
+```{r}
+Final |> colnames()
+
+```
+
+```{r}
+write.csv(Final,"CFP_ML_AllData_TicsNowVerbal_10_23_2026.csv")
+Final_clean <- Final |> 
+  drop_na()
+write.csv(Final_clean,"CFP_ML_ListwiseDeletion_TicsNowVerbal_10_23_2026.csv")
+Final_clean |> cor() |> round(2)
+Final_clean 
+
+Final = read.csv("CFP_ML_AllData_TicsNowVerbal_10_23_2026.csv")
+```
+
+```{r}
+colnames(Final)
+Final |> head()
+Final = Final |> select(-c(X))
+colnames(Final)
+```
+
+# Missingness and Imputation
+
+```{r}
+library(mice)
+library(VIM)
+```
+
+```{r}
+md.pattern(Final)
+
+FinalMissingReport = miss_var_summary(Final) %>%
+  mutate(across(where(is.numeric), ~ round(as.numeric(.), digits = 2)))
+FinalMissingReport
+write.csv(FinalMissingReport,'MissingnessSumary_10_23_2026.csv')
+aggr_plot <- aggr(Final, col=c('navyblue','red'), numbers=TRUE, sortVars=TRUE, labels=names(Final), cex.axis=.48, gap=1, ylab=c("Histogram of missing data","Pattern"))
+```
+
+```{r}
+FinalPredictors = Final |> select(-ID)
+FinalPredictors |> colnames()
+```
+
+```{r}
+FinalPredictors = FinalPredictors |> select(-c(CognitiveComposite,ImpairmentComposite,SubjectiveMemoryComposite))
+# Outcomes are excluded from the imputation model to prevent leakage between imputed predictors and outcomes
+colnames(FinalPredictors)
+```
+
+```{r}
+ImputedPredictors= mice(FinalPredictors,
+                        m=1, 
+                        maxit=500,
+                        method='pmm', 
+                        seed=500)
+nndf = complete(ImputedPredictors)
+nndf$ID = Final$ID
+
+nndf
+```
+
+## Remap family ID
+
+Family IDs are replaced by a dense index (`FAMID_idx`) that tracks within-household dependence.
+
+```{r}
+nndf  =nndf |> arrange(ID)
+
+nndf = nndf|> 
+  mutate(
+    ID_chr = as.character(ID),
+    FAMID  = substr(ID_chr, 1, 4)
+  ) |> 
+  select(-ID_chr)
+
+nndf = nndf |> mutate(FAMID_idx = dense_rank(FAMID)) |> select(-FAMID)
+
+to_join = Final |> select(ID,CognitiveComposite,
+                                     ImpairmentComposite,
+                                     SubjectiveMemoryComposite)
+FinalFinal = right_join(nndf,to_join,by='ID')
+colnames(FinalFinal)
+FinalFinal = FinalFinal |> select(FAMID_idx,ID,everything())
+FinalFinal
+```
+
+```{r}
+#now, using the non-imputed data, record the fraction of each row of predictors that is missing
+PredictorCols = Final |> select(-c(ID,
+                                   CognitiveComposite,
+                                   ImpairmentComposite,
+                                   SubjectiveMemoryComposite))
+
+# Normalize by the number of predictor columns rather than by the worst-
+# observed row in this sample. This makes RowFractionMissing comparable
+# across train/test splits, resamples, and external validation sets.
+
+RowMiss = Final |>
+  transmute(ID, RowFractionMissing = rowMeans(is.na(pick(all_of(names(PredictorCols))))))
+RowMiss
+```
+
+```{r}
+FinalFinal = FinalFinal |> left_join(RowMiss, by = "ID")
+
+
+FinalFinal
+```
+
+```{r}
+FinalFinal |> cor(use='pairwise.complete.obs') |> round(2) |>  as.data.frame() |> select(CognitiveComposite,
+                                     ImpairmentComposite,
+                                     SubjectiveMemoryComposite)
+
+FinalFinal
+```
+
+# Write Data
+
+```{r}
+write.csv(FinalFinal,"CFP_ML_MiceImputedPredictors_ThreeOutcomes_10_23_2026.csv")
+
+```
+
+# Checks on the Written File
+
+```{r}
+FF = read.csv("CFP_ML_MiceImputedPredictors_ThreeOutcomes_10_23_2026.csv")
+```
+
+```{r}
+FF |> select(ImpairmentComposite) |> table()
+```
+
+```{r}
+
+FF |>
+  summarize(across(c(CognitiveComposite, ImpairmentComposite, SubjectiveMemoryComposite),
+                   list(N    = ~sum(!is.na(.x)),
+                        Mean = ~mean(.x, na.rm = TRUE),
+                        SD   = ~sd(.x, na.rm = TRUE)))) |>
+  pivot_longer(everything(),
+               names_to = c("variable", ".value"),
+               names_sep = "_(?=[^_]+$)")
+
+
+FF |>
+  filter(!is.na(CognitiveComposite), is.na(ImpairmentComposite)) |>
+  select(ID) |>
+  left_join(dfc |> select(ID, starts_with("w13")), by = "ID") |>
+  left_join(w14tics |> select(ID, immediate_recall:verbal_fluency, CIND, dementia), by = "ID")
+
+
+# Wave 14 dementia cases and whether they have a Wave 13 impairment flag
+w14tics |> filter(dementia == 1) |> 
+  left_join(dfc |> select(ID, w13Impairment), by = "ID") |>
+  count(is.na(w13Impairment))
+```
+
+# Session Info
+
+```{r}
+sessionInfo()
+```
